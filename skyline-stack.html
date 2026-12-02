@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skyline Stack — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1b1030; height: 100%; overflow: hidden; }
+  body { font-family: "DejaVu Sans", Arial, sans-serif; color: #ffffff; }
+  #wrap { width: 1080px; height: 1920px; margin: 0 auto; position: relative; }
+  canvas { position: absolute; left: 0; top: 0; display: block; }
+  #hud { position: absolute; top: 0; left: 0; width: 1080px; text-align: center; padding-top: 64px; pointer-events: none; }
+  #title { font-size: 62px; font-weight: bold; letter-spacing: 9px; color: #ffffff; text-shadow: 0 4px 24px rgba(0,0,0,0.35); }
+  #sub { font-size: 29px; color: #ffe9c9; margin-top: 12px; letter-spacing: 3px; }
+  #height { font-size: 168px; font-weight: bold; color: #ffffff; margin-top: 18px; line-height: 1; text-shadow: 0 6px 30px rgba(0,0,0,0.35); }
+  #heightlabel { font-size: 27px; letter-spacing: 9px; color: #ffe9c9; margin-top: 8px; }
+  #hint { position: absolute; bottom: 84px; width: 1080px; text-align: center; font-size: 31px; color: rgba(255,255,255,0.85); letter-spacing: 3px; pointer-events: none; }
+  #over { position: absolute; left: 0; top: 0; width: 1080px; height: 1920px; display: none; align-items: center; justify-content: center; flex-direction: column; background: rgba(16,8,32,0.62); text-align: center; }
+  #over h1 { font-size: 104px; color: #ff5d73; margin: 0; letter-spacing: 4px; }
+  #over p { font-size: 52px; color: #ffffff; margin: 30px 0 0 0; }
+  #over .r { font-size: 34px; color: #ffd166; margin-top: 44px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1080" height="1920"></canvas>
+  <div id="hud">
+    <div id="title">SKYLINE STACK</div>
+    <div id="sub">built by my AI agent from ONE prompt</div>
+    <div id="height">0</div>
+    <div id="heightlabel">H E I G H T</div>
+  </div>
+  <div id="over"><h1>GAME OVER</h1><p id="final">Height: 0</p><p class="r">Press R to play again</p></div>
+  <div id="hint">SPACE / TAP TO DROP &nbsp;·&nbsp; PERFECT DROPS GROW THE BLOCK</div>
+</div>
+<script>
+(function () {
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var heightEl = document.getElementById('height');
+  var overEl = document.getElementById('over');
+  var finalEl = document.getElementById('final');
+
+  var W = 1080, H = 1920;
+  var BLOCK_H = 54;
+  var BASE_W = 420;
+  var GROUND_Y = 1760;          // world y of the ground line (world grows upward)
+  var PERFECT_TOL = 8;          // px of slack that still counts as a perfect drop
+  var GROW_STEP = 26;           // px a perfect streak gives back
+  var EDGE = 24;                // sliding block bounces inside this margin
+
+  var tower, moving, debris, particles, popups;
+  var height, combo, bestCombo, alive, started;
+  var cameraY, cameraTarget;
+  var spawnTimer, lastTime;
+  var drops;                    // {t, perfect, combo, height} for the capture bot
+  var autoPlan, autoIndex, autoStartAt;
+
+  function now() { return performance.now(); }
+
+  function blockColor(level) {
+    // Walk a warm-to-cool ramp as the tower climbs.
+    var stops = [
+      [255, 107, 107], [255, 159, 67], [254, 202, 87], [72, 219, 251],
+      [29, 209, 161], [95, 39, 205], [253, 121, 168], [255, 107, 107]
+    ];
+    var t = (level % 28) / 28 * (stops.length - 1);
+    var i = Math.floor(t), f = t - i;
+    var a = stops[i], b = stops[Math.min(i + 1, stops.length - 1)];
+    return 'rgb(' + Math.round(a[0] + (b[0] - a[0]) * f) + ',' +
+      Math.round(a[1] + (b[1] - a[1]) * f) + ',' + Math.round(a[2] + (b[2] - a[2]) * f) + ')';
+  }
+
+  function skyColors() {
+    // Dawn at the ground, bright day once the tower is tall.
+    var t = Math.min(height / 18, 1);
+    function mix(a, b) { return Math.round(a + (b - a) * t); }
+    return {
+      top: 'rgb(' + mix(43, 63) + ',' + mix(16, 140) + ',' + mix(84, 220) + ')',
+      mid: 'rgb(' + mix(147, 120) + ',' + mix(51, 190) + ',' + mix(110, 240) + ')',
+      low: 'rgb(' + mix(255, 190) + ',' + mix(150, 230) + ',' + mix(90, 250) + ')'
+    };
+  }
+
+  function reset() {
+    tower = [{ x: (W - BASE_W) / 2, w: BASE_W, level: 0 }];
+    height = 0; combo = 0; bestCombo = 0;
+    alive = true; started = false;
+    debris = []; particles = []; popups = [];
+    drops = [];
+    autoPlan = null; autoIndex = 0; autoStartAt = 0;
+    cameraY = 0; cameraTarget = 0;
+    spawnTimer = 0;
+    spawnBlock();
+    heightEl.textContent = '0';
+    overEl.style.display = 'none';
+    draw();
+  }
+
+  function topBlock() { return tower[tower.length - 1]; }
+
+  function spawnBlock() {
+    var top = topBlock();
+    var fromLeft = (height % 2 === 0);
+    moving = {
+      x: fromLeft ? EDGE : W - EDGE - top.w,
+      w: top.w,
+      dir: fromLeft ? 1 : -1,
+      speed: Math.min(400 + height * 20, 800),
+      level: height + 1
+    };
+  }
+
+  function addPopup(text, x, y, color, size) {
+    popups.push({ text: text, x: x, y: y, color: color, size: size || 54, born: now() });
+  }
+
+  function burst(x, y, color) {
+    for (var i = 0; i < 26; i++) {
+      var a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 260;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 120, born: now(), color: color });
+    }
+  }
+
+  function drop() {
+    if (!alive || !moving) return;
+    started = true;
+    var top = topBlock();
+    var m = moving;
+    var left = Math.max(m.x, top.x);
+    var right = Math.min(m.x + m.w, top.x + top.w);
+    var overlap = right - left;
+    var worldTopY = GROUND_Y - (height + 1) * BLOCK_H;
+    var relT = autoStartAt ? (now() - autoStartAt) / 1000 : 0;
+
+    if (overlap <= 0) {
+      // Clean miss: the whole block tumbles away and the run ends.
+      debris.push({ x: m.x, y: worldTopY - BLOCK_H, w: m.w, vy: 0, rot: 0, vr: (m.dir > 0 ? 1 : -1) * 1.6, color: blockColor(m.level) });
+      drops.push({ t: relT, perfect: false, combo: 0, height: height, miss: true });
+      moving = null;
+      alive = false;
+      finalEl.textContent = 'Height: ' + height + '  ·  Best combo x' + bestCombo;
+      overEl.style.display = 'flex';
+      return;
+    }
+
+    var perfect = Math.abs(m.x - top.x) <= PERFECT_TOL;
+    var placed;
+    if (perfect) {
+      combo++;
+      bestCombo = Math.max(bestCombo, combo);
+      var newW = top.w;
+      if (combo >= 3) newW = Math.min(BASE_W, top.w + GROW_STEP);
+      placed = { x: top.x + (top.w - newW) / 2, w: newW, level: m.level };
+      if (combo >= 2) addPopup('PERFECT x' + combo, W / 2, worldTopY - 60, '#ffd166', 64);
+      else addPopup('PERFECT', W / 2, worldTopY - 60, '#ffffff', 58);
+      if (combo >= 3 && newW > top.w) addPopup('BLOCK GROWS', W / 2, worldTopY - 140, '#7bf1a8', 44);
+      burst(placed.x + placed.w / 2, worldTopY, '#ffd166');
+    } else {
+      combo = 0;
+      placed = { x: left, w: overlap, level: m.level };
+      // The overhanging slice shears off and falls.
+      if (m.x < top.x) {
+        debris.push({ x: m.x, y: worldTopY - BLOCK_H, w: top.x - m.x, vy: 0, rot: 0, vr: -1.8, color: blockColor(m.level) });
+      } else {
+        debris.push({ x: top.x + top.w, y: worldTopY - BLOCK_H, w: (m.x + m.w) - (top.x + top.w), vy: 0, rot: 0, vr: 1.8, color: blockColor(m.level) });
+      }
+      if (overlap < 90) addPopup('SO CLOSE', W / 2, worldTopY - 60, '#ff9f43', 52);
+    }
+
+    tower.push(placed);
+    height++;
+    heightEl.textContent = String(height);
+    drops.push({ t: relT, perfect: perfect, combo: combo, height: height, miss: false });
+    moving = null;
+    spawnTimer = 0.28;
+    cameraTarget = Math.max(0, (height + 1) * BLOCK_H - 620);
+  }
+
+  function autoStep() {
+    if (!autoPlan || !alive || !moving || autoIndex >= autoPlan.length) return;
+    var top = topBlock();
+    var offset = autoPlan[autoIndex];
+    var targetX = offset >= 9000 ? top.x + top.w + 90 : top.x + offset;
+    var crossed = moving.dir > 0 ? moving.x >= targetX : moving.x <= targetX;
+    // A deliberate miss waits until the block has fully passed the tower.
+    if (offset >= 9000) crossed = moving.dir > 0 ? moving.x > top.x + top.w + 40 : moving.x + moving.w < top.x - 40;
+    if (crossed) {
+      // The programmed tap lands between frames: settle the block on the
+      // exact target the tap aimed at, then run the real drop mechanics.
+      if (offset < 9000) moving.x = Math.max(EDGE, Math.min(W - EDGE - moving.w, targetX));
+      autoIndex++; drop();
+    }
+  }
+
+  function update(dt) {
+    if (spawnTimer > 0) {
+      spawnTimer -= dt;
+      if (spawnTimer <= 0 && alive && !moving) spawnBlock();
+    }
+    if (moving) {
+      moving.x += moving.dir * moving.speed * dt;
+      if (moving.x < EDGE) { moving.x = EDGE; moving.dir = 1; }
+      if (moving.x + moving.w > W - EDGE) { moving.x = W - EDGE - moving.w; moving.dir = -1; }
+    }
+    autoStep();
+    cameraY += (cameraTarget - cameraY) * Math.min(1, dt * 5);
+    for (var i = debris.length - 1; i >= 0; i--) {
+      var d = debris[i];
+      d.vy += 2400 * dt; d.y += d.vy * dt; d.rot += d.vr * dt;
+      if (d.y > GROUND_Y + 400) debris.splice(i, 1);
+    }
+    var t = now();
+    particles = particles.filter(function (p) { return t - p.born < 700; });
+    for (var j = 0; j < particles.length; j++) {
+      var p = particles[j];
+      p.vy += 900 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+    popups = popups.filter(function (p) { return t - p.born < 1100; });
+  }
+
+  function drawBlock(x, worldY, w, level, alpha) {
+    var y = worldY + cameraY;
+    ctx.save();
+    ctx.globalAlpha = alpha == null ? 1 : alpha;
+    ctx.fillStyle = blockColor(level);
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, BLOCK_H - 6, 10);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.28)';
+    ctx.beginPath();
+    ctx.roundRect(x + 6, y + 5, Math.max(0, w - 12), 12, 6);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.roundRect(x + 6, y + BLOCK_H - 22, Math.max(0, w - 12), 10, 5);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function draw() {
+    var sky = skyColors();
+    var grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, sky.top); grad.addColorStop(0.55, sky.mid); grad.addColorStop(1, sky.low);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Sun climbs with the tower.
+    var sunY = 520 - Math.min(height, 18) * 14 + cameraY * 0.15;
+    ctx.fillStyle = 'rgba(255, 214, 120, 0.95)';
+    ctx.beginPath(); ctx.arc(860, sunY, 74, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255, 214, 120, 0.25)';
+    ctx.beginPath(); ctx.arc(860, sunY, 118, 0, Math.PI * 2); ctx.fill();
+
+    // Clouds drift at two depths.
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    var drift = (now() / 90) % 1400;
+    [[-200 + drift * 0.4, 760], [500 + drift * 0.25, 1020], [100 + drift * 0.5, 1290]].forEach(function (c) {
+      var cx = ((c[0] % 1400) + 1400) % 1400 - 160;
+      var cy = c[1] + cameraY * 0.35;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 130, 34, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 80, cy + 8, 90, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Distant skyline silhouette near the ground.
+    ctx.fillStyle = 'rgba(27,16,48,0.55)';
+    var baseY = GROUND_Y + cameraY;
+    var widths = [90, 140, 70, 180, 110, 80, 160, 100, 130, 90];
+    var bx = 0;
+    for (var i = 0; i < widths.length; i++) {
+      var bh = 120 + ((i * 53) % 160);
+      ctx.fillRect(bx, baseY - bh, widths[i], bh);
+      bx += widths[i] + 8;
+    }
+    ctx.fillStyle = '#241243';
+    ctx.fillRect(0, baseY, W, H - baseY + 200);
+
+    // Tower, debris, then the sliding block on its guide line.
+    for (var k = 0; k < tower.length; k++) {
+      drawBlock(tower[k].x, GROUND_Y - (k + 1) * BLOCK_H, tower[k].w, tower[k].level, 1);
+    }
+    for (var d = 0; d < debris.length; d++) {
+      var db = debris[d];
+      ctx.save();
+      ctx.translate(db.x + db.w / 2, db.y + cameraY + BLOCK_H / 2);
+      ctx.rotate(db.rot);
+      ctx.fillStyle = db.color;
+      ctx.beginPath(); ctx.roundRect(-db.w / 2, -BLOCK_H / 2, db.w, BLOCK_H - 6, 8); ctx.fill();
+      ctx.restore();
+    }
+    if (moving) {
+      var my = GROUND_Y - (height + 2) * BLOCK_H;
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.setLineDash([10, 12]);
+      ctx.beginPath(); ctx.moveTo(EDGE, my + BLOCK_H + 6 + cameraY); ctx.lineTo(W - EDGE, my + BLOCK_H + 6 + cameraY); ctx.stroke();
+      ctx.setLineDash([]);
+      drawBlock(moving.x, my, moving.w, moving.level, 1);
+    }
+
+    for (var p = 0; p < particles.length; p++) {
+      var pt = particles[p];
+      ctx.fillStyle = pt.color;
+      ctx.globalAlpha = 1 - (now() - pt.born) / 700;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y + cameraY, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    ctx.textAlign = 'center';
+    for (var q = 0; q < popups.length; q++) {
+      var pu = popups[q];
+      var age = (now() - pu.born) / 1100;
+      ctx.globalAlpha = age < 0.15 ? age / 0.15 : 1 - Math.max(0, (age - 0.6) / 0.4);
+      ctx.font = 'bold ' + pu.size + 'px "DejaVu Sans", Arial, sans-serif';
+      ctx.fillStyle = pu.color;
+      ctx.fillText(pu.text, pu.x, pu.y + cameraY - age * 70);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function frame(ts) {
+    if (!lastTime) lastTime = ts;
+    var dt = Math.min((ts - lastTime) / 1000, 0.05);
+    lastTime = ts;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  function press() {
+    if (!alive) return;
+    drop();
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if (e.code === 'Space' || e.code === 'ArrowDown') { e.preventDefault(); press(); }
+    if (e.code === 'KeyR' && !alive) reset();
+  });
+  canvas.addEventListener('pointerdown', press);
+
+  window.__sky = {
+    state: function () {
+      return { height: height, combo: combo, bestCombo: bestCombo, alive: alive, started: started,
+        moving: moving ? { x: moving.x, w: moving.w, dir: moving.dir, speed: moving.speed } : null,
+        top: { x: topBlock().x, w: topBlock().w } };
+    },
+    drops: function () { return drops.slice(); },
+    auto: function (plan) { autoPlan = plan.slice(); autoIndex = 0; autoStartAt = now(); },
+    reset: reset
+  };
+
+  reset();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
